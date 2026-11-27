@@ -62,6 +62,30 @@ def registrar(email: str, password: str, nombre: str) -> bool:
     return True
 
 
+# ---------- recuperar contraseña ----------
+
+def enviar_recuperacion(email: str) -> None:
+    """Pide a Supabase el correo de recuperación. No revela si el correo tiene cuenta."""
+    sb().auth.reset_password_for_email(email)
+
+
+def verificar_codigo_recuperacion(email: str, codigo: str) -> None:
+    """Valida el código del correo; si es correcto, deja una sesión para cambiar la contraseña."""
+    sb().auth.verify_otp({"email": email, "token": codigo, "type": "recovery"})
+
+
+def verificar_enlace_recuperacion(token_hash: str) -> None:
+    """Valida el enlace del correo (llega en la dirección como ?token_hash=...&type=recovery)."""
+    sb().auth.verify_otp({"token_hash": token_hash, "type": "recovery"})
+
+
+def cambiar_clave(password: str) -> None:
+    """Cambia la contraseña de la sesión actual y entra a la app."""
+    client = sb()
+    res = client.auth.update_user({"password": password})
+    _cargar_persona(client, res.user.id)
+
+
 def logout() -> None:
     try:
         sb().auth.sign_out()
@@ -207,6 +231,22 @@ def eliminar_grupo(grupo_id: int) -> None:
 
 
 # ---------- mensajes de error ----------
+
+def mensaje_error_auth(e: Exception) -> str:
+    """Mensajes en español para los errores de inicio de sesión y recuperación."""
+    codigo = getattr(e, "code", None) or ""
+    texto = getattr(e, "message", None) or str(e)
+    t = texto.lower()
+    if codigo in ("otp_expired", "bad_code_verifier") or ("token" in t and ("expired" in t or "invalid" in t)):
+        return "El enlace o el código no es válido o ya expiró. Pide un correo nuevo."
+    if codigo == "same_password" or "different from the old" in t:
+        return "La contraseña nueva debe ser distinta de la anterior."
+    if codigo == "weak_password" or "password should" in t:
+        return "La contraseña es demasiado débil. Prueba con una más larga."
+    if codigo.startswith("over_") or "rate limit" in t or "security purposes" in t:
+        return "Se pidieron demasiados correos seguidos. Espera unos minutos y vuelve a intentarlo."
+    return f"Ocurrió un error: {texto}"
+
 
 def mensaje_error(e: Exception) -> str:
     if isinstance(e, PermissionError):
