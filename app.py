@@ -16,6 +16,15 @@ def _error_clave(clave1: str, clave2: str) -> str | None:
 def revisar_enlace_recuperacion() -> None:
     """Si la app se abrió desde el enlace del correo de recuperación, lo valida."""
     params = st.query_params
+    if params.get("error_code") or params.get("error"):
+        if params.get("error_code") == "otp_expired":
+            mensaje = ("El enlace del correo ya no es válido: se usó antes, venció o se pidió "
+                       "un correo más nuevo. Pide otro en «Olvidé mi contraseña» y abre solo el último.")
+        else:
+            mensaje = f"No se pudo usar el enlace del correo: {params.get('error_description', 'error desconocido')}"
+        st.query_params.clear()
+        st.session_state["aviso_login"] = mensaje
+        return
     codigo = params.get("code")
     if not codigo:
         return
