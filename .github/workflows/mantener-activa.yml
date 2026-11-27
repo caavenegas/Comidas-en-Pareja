@@ -1,0 +1,58 @@
+name: Mantener app activa
+
+on:
+  schedule:
+    - cron: "47 */6 * * *"   # cada 6 horas (hora UTC)
+  workflow_dispatch:          # permite ejecutarlo a mano desde la pestaña Actions
+
+jobs:
+  despertar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Instalar navegador
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Visitar la app de Streamlit
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+        run: |
+          python - <<'EOF'
+          import os, re
+          from playwright.sync_api import sync_playwright
+
+          with sync_playwright() as p:
+              navegador = p.chromium.launch()
+              pagina = navegador.new_page()
+              pagina.goto(os.environ["APP_URL"], timeout=90_000)
+              pagina.wait_for_timeout(8_000)
+
+              dormida = False
+              for marco in pagina.frames:
+                  boton = marco.get_by_role("button", name=re.compile("get this app back up", re.I))
+                  if boton.count() > 0:
+                      dormida = True
+                      boton.first.click()
+                      break
+
+              if dormida:
+                  print("La app estaba dormida: despertándola…")
+                  pagina.wait_for_timeout(90_000)
+              else:
+                  print("La app estaba activa.")
+                  pagina.wait_for_timeout(15_000)
+
+              navegador.close()
+          EOF
+
+      - name: Consultar Supabase
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          codigo=$(curl -s -o /dev/null -w "%{http_code}" \
+            "$SUPABASE_URL/rest/v1/dim_tipo_restaurante?select=tipo&limit=1" \
+            -H "apikey: $SUPABASE_KEY")
+          echo "Supabase respondió con código $codigo"
