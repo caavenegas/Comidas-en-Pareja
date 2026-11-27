@@ -16,14 +16,15 @@ def _error_clave(clave1: str, clave2: str) -> str | None:
 def revisar_enlace_recuperacion() -> None:
     """Si la app se abrió desde el enlace del correo de recuperación, lo valida."""
     params = st.query_params
-    if params.get("type") != "recovery" or not params.get("token_hash"):
+    codigo = params.get("code")
+    if not codigo:
         return
-    token_hash = params["token_hash"]
+    rid = params.get("recuperar")
     st.query_params.clear()            # el enlace sirve una sola vez; se quita de la dirección
     if db.esta_logueado():
         db.logout()
     try:
-        db.verificar_enlace_recuperacion(token_hash)
+        db.verificar_enlace_recuperacion(codigo, rid)
     except Exception as e:
         st.session_state["aviso_login"] = db.mensaje_error_auth(e)
     else:
@@ -57,11 +58,11 @@ def vista_nueva_clave() -> None:
 
 
 def pestana_recuperar() -> None:
-    """Pide el correo y luego el código que llega en él, junto con la contraseña nueva."""
+    """Pide el correo al que Supabase enviará el enlace para elegir una contraseña nueva."""
     correo = st.session_state.get("recuperar_correo")
 
     if correo is None:
-        st.caption("Te enviaremos un correo con un enlace y un código para elegir una contraseña nueva.")
+        st.caption("Te enviaremos un correo con un enlace para elegir una contraseña nueva.")
         with st.form("recuperar"):
             email = st.text_input("Correo", key="recuperar_email")
             pedir = st.form_submit_button("Enviar correo", type="primary")
@@ -80,36 +81,11 @@ def pestana_recuperar() -> None:
 
     st.success(
         f"Si {correo} tiene una cuenta, te llegará un correo en unos minutos. "
-        "Abre el enlace o escribe aquí el código que trae."
+        "Ábrelo y pulsa el enlace para elegir tu nueva contraseña. Revisa también la carpeta de spam."
     )
-    with st.form("recuperar_codigo"):
-        codigo = st.text_input("Código del correo", max_chars=10)
-        clave1 = st.text_input("Nueva contraseña (mínimo 6 caracteres)", type="password",
-                               key="recuperar_clave1")
-        clave2 = st.text_input("Repite la contraseña", type="password", key="recuperar_clave2")
-        cambiar = st.form_submit_button("Cambiar contraseña", type="primary")
-    if cambiar:
-        error = None if codigo.strip() else "Escribe el código que te llegó por correo."
-        error = error or _error_clave(clave1, clave2)
-        if error:
-            st.error(error)
-        else:
-            try:
-                # El código sirve una sola vez: si ya se validó y falló otra cosa, no se repite
-                if not st.session_state.get("recuperar_verificado"):
-                    db.verificar_codigo_recuperacion(correo, codigo.strip())
-                    st.session_state["recuperar_verificado"] = True
-                db.cambiar_clave(clave1)
-            except Exception as e:
-                st.error(db.mensaje_error_auth(e))
-            else:
-                st.session_state.pop("recuperar_correo", None)
-                st.session_state.pop("recuperar_verificado", None)
-                st.session_state["clave_cambiada"] = True
-                st.rerun()
+    st.caption("El enlace sirve una sola vez y vence en una hora.")
     if st.button("Usar otro correo o pedir uno nuevo"):
         st.session_state.pop("recuperar_correo", None)
-        st.session_state.pop("recuperar_verificado", None)
         st.rerun()
 
 

@@ -1,8 +1,14 @@
 """Acceso a Supabase: sesión, consultas y acciones. Cada sesión de Streamlit tiene su propio cliente."""
 from __future__ import annotations
 
+import base64
+import hashlib
+import secrets
+import threading
 import time
+from urllib.parse import urlsplit
 
+import httpx
 import streamlit as st
 from supabase import create_client
 
@@ -63,20 +69,114 @@ def registrar(email: str, password: str, nombre: str) -> bool:
 
 
 # ---------- recuperar contraseña ----------
+# Se usa el modo "PKCE" de Supabase con la plantilla de correo que trae por defecto:
+# el enlace del correo vuelve a la app con ?code=...&recuperar=<id>, que Streamlit sí puede leer.
+# Para canjear ese código hace falta una clave (code_verifier) que se genera al pedir el correo.
+# Como el enlace se abre en otra sesión, la clave se guarda en la memoria del servidor (1 hora).
+
+_VIGENCIA_ENLACE = 3600          # segundos; igual que la vigencia por defecto del correo en Supabase
+_MAX_PENDIENTES = 200
+
+
+class ErrorAuth(Exception):
+    def __init__(self, message: str, code: str = "") -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+@st.cache_resource
+def _pendientes() -> dict:
+    """Claves de recuperación pendientes, compartidas por todas las sesiones del servidor."""
+    return {"lock": threading.Lock(), "datos": {}}
+
+
+def _limpiar_pendientes(datos: dict) -> None:
+    limite = time.time() - _VIGENCIA_ENLACE
+    for rid in [r for r, (_, t) in datos.items() if t < limite]:
+        del datos[rid]
+    while len(datos) > _MAX_PENDIENTES:
+        del datos[min(datos, key=lambda r: datos[r][1])]
+
+
+def _origen_app() -> str | None:
+    """Dirección base de la app (ej. https://mi-app.streamlit.app/)."""
+    fijo = st.secrets.get("APP_URL")
+    if fijo:
+        return str(fijo).rstrip("/") + "/"
+    try:
+        partes = urlsplit(st.context.url)
+    except Exception:
+        return None
+    if not partes.scheme or not partes.netloc:
+        return None
+    return f"{partes.scheme}://{partes.netloc}/"
+
 
 def enviar_recuperacion(email: str) -> None:
     """Pide a Supabase el correo de recuperación. No revela si el correo tiene cuenta."""
-    sb().auth.reset_password_for_email(email)
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    rid = secrets.token_urlsafe(12)
+
+    params = {}
+    origen = _origen_app()
+    if origen:
+        params["redirect_to"] = f"{origen}?recuperar={rid}"
+
+    url = st.secrets["SUPABASE_URL"].rstrip("/") + "/auth/v1/recover"
+    clave = st.secrets["SUPABASE_KEY"]
+    res = httpx.post(
+        url,
+        params=params,
+        headers={"apikey": clave},
+        json={"email": email, "code_challenge": challenge, "code_challenge_method": "s256"},
+        timeout=20,
+    )
+    if res.status_code >= 400:
+        try:
+            cuerpo = res.json()
+        except ValueError:
+            cuerpo = {}
+        raise ErrorAuth(
+            cuerpo.get("msg") or cuerpo.get("message") or res.text,
+            cuerpo.get("error_code") or cuerpo.get("code") or "",
+        )
+
+    almacen = _pendientes()
+    with almacen["lock"]:
+        _limpiar_pendientes(almacen["datos"])
+        almacen["datos"][rid] = (verifier, time.time())
 
 
-def verificar_codigo_recuperacion(email: str, codigo: str) -> None:
-    """Valida el código del correo; si es correcto, deja una sesión para cambiar la contraseña."""
-    sb().auth.verify_otp({"email": email, "token": codigo, "type": "recovery"})
+def verificar_enlace_recuperacion(codigo: str, rid: str | None) -> None:
+    """Canjea el código del enlace por una sesión para cambiar la contraseña."""
+    almacen = _pendientes()
+    with almacen["lock"]:
+        _limpiar_pendientes(almacen["datos"])
+        if rid and rid in almacen["datos"]:
+            candidatos = [rid]
+        elif rid:
+            candidatos = []
+        else:
+            # Si Supabase no devolvió el id (dirección no autorizada), se prueban los más recientes
+            candidatos = sorted(almacen["datos"], key=lambda r: almacen["datos"][r][1], reverse=True)[:10]
+        claves = [(r, almacen["datos"][r][0]) for r in candidatos]
 
+    if not claves:
+        raise ErrorAuth("El enlace ya no es válido.", "flow_state_expired")
 
-def verificar_enlace_recuperacion(token_hash: str) -> None:
-    """Valida el enlace del correo (llega en la dirección como ?token_hash=...&type=recovery)."""
-    sb().auth.verify_otp({"token_hash": token_hash, "type": "recovery"})
+    ultimo_error: Exception | None = None
+    for r, verifier in claves:
+        try:
+            sb().auth.exchange_code_for_session({"auth_code": codigo, "code_verifier": verifier})
+        except Exception as e:
+            ultimo_error = e
+            continue
+        with almacen["lock"]:
+            almacen["datos"].pop(r, None)
+        return
+    raise ultimo_error
 
 
 def cambiar_clave(password: str) -> None:
@@ -237,8 +337,10 @@ def mensaje_error_auth(e: Exception) -> str:
     codigo = getattr(e, "code", None) or ""
     texto = getattr(e, "message", None) or str(e)
     t = texto.lower()
-    if codigo in ("otp_expired", "bad_code_verifier") or ("token" in t and ("expired" in t or "invalid" in t)):
-        return "El enlace o el código no es válido o ya expiró. Pide un correo nuevo."
+    if (codigo in ("otp_expired", "bad_code_verifier", "flow_state_expired", "flow_state_not_found")
+            or "flow state" in t or "code verifier" in t or "code challenge" in t
+            or "ya no es válido" in t or ("token" in t and ("expired" in t or "invalid" in t))):
+        return "El enlace no es válido o ya expiró. Pide un correo nuevo en «Olvidé mi contraseña»."
     if codigo == "same_password" or "different from the old" in t:
         return "La contraseña nueva debe ser distinta de la anterior."
     if codigo == "weak_password" or "password should" in t:
