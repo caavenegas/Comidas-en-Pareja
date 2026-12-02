@@ -7,15 +7,33 @@ on:
 
 jobs:
   despertar:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - name: Mantener activa la base de Supabase
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          codigo=$(curl -s -o respuesta.txt -w "%{http_code}" -X POST \
+            "$SUPABASE_URL/rest/v1/rpc/ping" \
+            -H "apikey: $SUPABASE_KEY" \
+            -H "Content-Type: application/json" \
+            -d '{}')
+          echo "Supabase respondió con código $codigo: $(cat respuesta.txt)"
+          if [ "$codigo" != "200" ]; then
+            echo "::error::Supabase no respondió bien. Puede que el proyecto esté pausado."
+            exit 1
+          fi
+
       - name: Instalar navegador
+        if: always()
         run: |
           pip install playwright
           python -m playwright install --with-deps chromium
 
       - name: Visitar la app de Streamlit
+        if: always()
         env:
           APP_URL: ${{ secrets.APP_URL }}
         run: |
@@ -46,13 +64,3 @@ jobs:
 
               navegador.close()
           EOF
-
-      - name: Consultar Supabase
-        env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-        run: |
-          codigo=$(curl -s -o /dev/null -w "%{http_code}" \
-            "$SUPABASE_URL/rest/v1/dim_tipo_restaurante?select=tipo&limit=1" \
-            -H "apikey: $SUPABASE_KEY")
-          echo "Supabase respondió con código $codigo"
